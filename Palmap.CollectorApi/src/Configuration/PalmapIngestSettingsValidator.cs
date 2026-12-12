@@ -1,6 +1,7 @@
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
-using System.Text.RegularExpressions;
 
 namespace Palmap.CollectorApi.Configuration;
 
@@ -49,28 +50,15 @@ internal sealed class PalmapIngestSettingsValidator(IHostEnvironment environment
             errors.Add("PalmapIngest:ClientSecret must contain 32 to 128 base64url characters and cannot contain a colon.");
         }
 
-        if (!TryDecodePrivacyKey(settings.PrivacyKey, out var key) || key.Length != 32)
+        Span<byte> key = stackalloc byte[32];
+        var validKey = Convert.TryFromBase64String(settings.PrivacyKey ?? string.Empty, key, out var length)
+            && length == key.Length;
+        CryptographicOperations.ZeroMemory(key);
+        if (!validKey)
         {
             errors.Add("PalmapIngest:PrivacyKey must be base64 containing exactly 256 bits.");
         }
 
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
-    }
-
-    internal static byte[] DecodePrivacyKey(string value) =>
-        Convert.FromBase64String(value);
-
-    private static bool TryDecodePrivacyKey(string? value, out byte[] key)
-    {
-        try
-        {
-            key = string.IsNullOrWhiteSpace(value) ? [] : Convert.FromBase64String(value);
-            return true;
-        }
-        catch (FormatException)
-        {
-            key = [];
-            return false;
-        }
     }
 }

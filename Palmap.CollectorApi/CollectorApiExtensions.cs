@@ -30,9 +30,7 @@ public static class CollectorApiExtensions
         builder.Services.AddSingleton<LatestSnapshotQueue>();
         builder.Services.AddSingleton<IdleSnapshotPolicy>();
         builder.Services.AddSingleton<GameDataRefreshSignal>();
-        builder.Services.AddSingleton<SnapshotCollectorApiService>();
-        builder.Services.AddSingleton<ICollectorApiService>(services =>
-            services.GetRequiredService<SnapshotCollectorApiService>());
+        builder.Services.AddSingleton<ICollectorApiService, SnapshotCollectorApiService>();
         builder.Services.AddHttpClient(SnapshotDeliveryService.HttpClientName, client =>
             client.Timeout = Timeout.InfiniteTimeSpan);
         builder.Services.AddHostedService<SnapshotDeliveryService>();

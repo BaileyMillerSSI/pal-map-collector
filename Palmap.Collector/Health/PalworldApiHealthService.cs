@@ -12,33 +12,30 @@ internal sealed class PalworldApiHealthService(
     TimeProvider timeProvider,
     ILogger<PalworldApiHealthService> logger) : IPalworldApiHealthService, IDisposable
 {
-    private const int Unknown = -1;
-    private const int Unhealthy = 0;
-    private const int Healthy = 1;
-
     private readonly SemaphoreSlim _probeLock = new(1, 1);
-    private int _state = Unknown;
-    private long _lastProbeTimestamp;
+    private Probe? _lastProbe;
+
+    private sealed record Probe(bool Healthy, long Timestamp);
 
     public async Task<bool> IsHealthy(CancellationToken cancellationToken = default)
     {
-        if (TryGetCachedState(out var isHealthy))
+        if (CachedHealth() is { } cached)
         {
-            return isHealthy;
+            return cached;
         }
 
         await _probeLock.WaitAsync(cancellationToken);
 
         try
         {
-            if (TryGetCachedState(out isHealthy))
+            if (CachedHealth() is { } refreshed)
             {
-                return isHealthy;
+                return refreshed;
             }
 
             using var palworldApiService = palworldApiServiceFactory.Create();
-            isHealthy = await palworldApiService.Ping(cancellationToken);
-            SetState(isHealthy ? Healthy : Unhealthy);
+            var isHealthy = await palworldApiService.Ping(cancellationToken);
+            SetState(isHealthy);
             return isHealthy;
         }
         finally
@@ -57,60 +54,40 @@ internal sealed class PalworldApiHealthService(
         }
     }
 
-    public void MarkUnhealthy() => SetState(Unhealthy);
+    public void MarkUnhealthy() => SetState(false);
 
     public void Dispose() => _probeLock.Dispose();
 
-    private bool TryGetCachedState(out bool isHealthy)
+    private bool? CachedHealth()
     {
-        var state = Volatile.Read(ref _state);
-        var lastProbeTimestamp = Interlocked.Read(ref _lastProbeTimestamp);
-
-        if (state == Unknown || lastProbeTimestamp == 0)
-        {
-            isHealthy = false;
-            return false;
-        }
-
-        var cacheDuration = TimeSpan.FromMilliseconds(
-            collectorSettings.CurrentValue.PalworldHealthCacheDurationMs);
-
-        if (timeProvider.GetElapsedTime(lastProbeTimestamp) >= cacheDuration)
-        {
-            isHealthy = false;
-            return false;
-        }
-
-        isHealthy = state == Healthy;
-        return true;
+        var probe = Volatile.Read(ref _lastProbe);
+        var cacheDuration = TimeSpan.FromMilliseconds(collectorSettings.CurrentValue.PalworldHealthCacheDurationMs);
+        return probe is not null && timeProvider.GetElapsedTime(probe.Timestamp) < cacheDuration
+            ? probe.Healthy
+            : null;
     }
 
-    private void SetState(int newState)
+    private void SetState(bool healthy)
     {
-        var previousState = Interlocked.Exchange(ref _state, newState);
-        Interlocked.Exchange(ref _lastProbeTimestamp, timeProvider.GetTimestamp());
-
-        if (previousState == newState)
+        var previous = Interlocked.Exchange(ref _lastProbe, new Probe(healthy, timeProvider.GetTimestamp()));
+        if (previous?.Healthy == healthy)
         {
             return;
         }
 
-        if (newState == Healthy)
-        {
-            if (previousState == Unknown)
-            {
-                logger.LogDebug("Palworld REST API is available.");
-            }
-            else
-            {
-                logger.LogInformation("Palworld REST API recovered; polling resumed and fresh data is available again.");
-            }
-        }
-        else
+        if (!healthy)
         {
             logger.LogWarning(
                 "Palworld REST API became unavailable; polling is paused and snapshots retain the last known data. " +
                 "Check that Palworld is running and the REST credentials are correct; the collector will retry.");
+        }
+        else if (previous is null)
+        {
+            logger.LogDebug("Palworld REST API is available.");
+        }
+        else
+        {
+            logger.LogInformation("Palworld REST API recovered; polling resumed and fresh data is available again.");
         }
     }
 }

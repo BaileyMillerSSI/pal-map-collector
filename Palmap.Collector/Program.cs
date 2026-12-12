@@ -87,7 +87,6 @@ internal static class Program
 
     private static void AddCollectorBackgroundServices(IServiceCollection services)
     {
-        services.AddSingleton(TimeProvider.System);
         services.AddSingleton<ICollectorDelay, CollectorDelay>();
         services.AddSingleton<IPalworldApiHealthService, PalworldApiHealthService>();
         services.AddHostedService<PlayerLocationReporterTimedBackgroundService>();

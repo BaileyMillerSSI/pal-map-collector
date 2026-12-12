@@ -13,24 +13,17 @@ internal sealed class PlayerLocationReporterTimedBackgroundService(
     IPalworldApiHealthService palworldHealthService,
     ICollectorDelay collectorDelay,
     ILogger<PlayerLocationReporterTimedBackgroundService> logger)
-    : TimedReporterBackgroundService(palworldHealthService, collectorDelay, logger)
+    : TimedReporterBackgroundService(
+        CollectorSourceSection.Players, "player locations",
+        collectorApiService, collectorSettings, palworldHealthService, collectorDelay, logger)
 {
-    protected override int ReportIntervalMs => collectorSettings.CurrentValue.PlayerLocationUpdateIntervalMs;
-
-    protected override int FailureRetryIntervalMs => collectorSettings.CurrentValue.FailureRetryIntervalMs;
-
-    protected override string ReportDescription => "player locations";
+    protected override int ReportIntervalMs => Settings.PlayerLocationUpdateIntervalMs;
 
     internal override async Task ReportOnce(CancellationToken cancellationToken)
     {
         using var palworldApiService = palworldApiServiceFactory.Create();
         var players = await palworldApiService.PlayerList(cancellationToken);
-        await collectorApiService.ReportPlayerLocations(players, cancellationToken);
+        Collector.ReportPlayerLocations(players);
         logger.LogDebug("Collected {PlayerCount} player locations.", players.Players.Count);
     }
-
-    protected override Task ReportFailure(
-        CollectorSourceFailure failure,
-        CancellationToken cancellationToken) =>
-        collectorApiService.ReportFailure(CollectorSourceSection.Players, failure, cancellationToken);
 }
