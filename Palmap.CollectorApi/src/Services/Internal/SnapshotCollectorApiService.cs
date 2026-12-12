@@ -1,7 +1,6 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Palmap.CollectorApi.Configuration;
-using Palmap.CollectorApi.Services;
 using Palmap.PalworldApi.Models;
 using Palmap.Protocol;
 
@@ -15,61 +14,45 @@ internal sealed class SnapshotCollectorApiService(
     TimeProvider timeProvider,
     ILogger<SnapshotCollectorApiService> logger) : ICollectorApiService
 {
+    private static readonly string CollectorVersion =
+        typeof(SnapshotCollectorApiService).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
     private readonly object _gate = new();
     private readonly Guid _collectorEpoch = Guid.NewGuid();
+    private readonly SourceSlot _playersSlot = new("players");
+    private readonly SourceSlot _worldSlot = new("world");
+    private readonly SourceSlot _serverSlot = new("server");
+    private readonly HashSet<string> _stageRefreshPending = [];
     private IReadOnlyList<SanitizedPlayer>? _players;
     private SanitizedWorld? _world;
     private PublicServerDetails? _server;
-    private SourceSlot _playersSlot;
-    private SourceSlot _worldSlot;
-    private SourceSlot _serverSlot;
-    private readonly HashSet<string> _invalidSections = [];
-    private HashSet<string> _stageRefreshPending = [];
     private long _stageRevision;
     private long _sequence;
 
-    public Task ReportPlayerLocations(PlayerListResponse players, CancellationToken cancellationToken = default)
-    {
-        Update(
-            () =>
+    public void ReportPlayerLocations(PlayerListResponse players) =>
+        Update(_playersSlot, () =>
+        {
+            var nextPlayers = sanitizer.Players(players);
+            var previous = _players?.ToDictionary(player => player.Id, StringComparer.Ordinal);
+            var threshold = collectorSettings.CurrentValue.StageRefreshDistance;
+            var thresholdSquared = (double)threshold * threshold;
+            var refreshWorld = false;
+            foreach (var player in nextPlayers)
             {
-                var nextPlayers = sanitizer.Players(players);
-                var previous = _players?.ToDictionary(player => player.Id, StringComparer.Ordinal)
-                    ?? new Dictionary<string, SanitizedPlayer>(StringComparer.Ordinal);
-                var online = nextPlayers.Select(player => player.Id).ToHashSet(StringComparer.Ordinal);
-                var threshold = collectorSettings.CurrentValue.StageRefreshDistance;
-                var thresholdSquared = (double)threshold * threshold;
-                var refreshWorld = false;
-                foreach (var player in nextPlayers)
+                if (previous is null || !previous.TryGetValue(player.Id, out var oldPlayer) ||
+                    Math.Pow(player.X - oldPlayer.X, 2) + Math.Pow(player.Y - oldPlayer.Y, 2) >= thresholdSquared)
                 {
-                    if (!previous.TryGetValue(player.Id, out var oldPlayer))
-                    {
-                        refreshWorld |= _stageRefreshPending.Add(player.Id);
-                        continue;
-                    }
-
-                    var distanceSquared =
-                        Math.Pow(player.X - oldPlayer.X, 2) +
-                        Math.Pow(player.Y - oldPlayer.Y, 2);
-                    if (distanceSquared >= thresholdSquared)
-                    {
-                        refreshWorld |= _stageRefreshPending.Add(player.Id);
-                    }
+                    refreshWorld |= _stageRefreshPending.Add(player.Id);
                 }
+            }
 
-                _stageRefreshPending.RemoveWhere(id => !online.Contains(id));
-                if (refreshWorld)
-                {
-                    gameDataRefreshSignal.Request(++_stageRevision);
-                }
+            _stageRefreshPending.IntersectWith(nextPlayers.Select(player => player.Id));
+            if (refreshWorld)
+            {
+                gameDataRefreshSignal.Request(++_stageRevision);
+            }
 
-                _players = nextPlayers;
-                _playersSlot = _playersSlot.Succeeded(timeProvider.GetUtcNow());
-            },
-            () => _playersSlot = _playersSlot.Failed(timeProvider.GetUtcNow(), SnapshotSourceState.Unavailable),
-            "players");
-        return Task.CompletedTask;
-    }
+            _players = nextPlayers;
+        });
 
     public long CaptureWorldRevision()
     {
@@ -79,153 +62,109 @@ internal sealed class SnapshotCollectorApiService(
         }
     }
 
-    public Task ReportGameData(
-        WorldActorSnapshotResponse snapshot,
-        long requestedRevision,
-        CancellationToken cancellationToken = default)
-    {
-        Update(
-            () =>
+    public void ReportGameData(WorldActorSnapshotResponse snapshot, long requestedRevision) =>
+        Update(_worldSlot, () =>
+        {
+            _world = sanitizer.World(snapshot);
+            if (requestedRevision == _stageRevision)
             {
-                _world = sanitizer.World(snapshot);
-                if (requestedRevision == _stageRevision)
-                {
-                    _stageRefreshPending.Clear();
-                }
+                _stageRefreshPending.Clear();
+            }
+        });
 
-                _worldSlot = _worldSlot.Succeeded(timeProvider.GetUtcNow());
-            },
-            () => _worldSlot = _worldSlot.Failed(timeProvider.GetUtcNow(), SnapshotSourceState.Unavailable),
-            "world");
-        return Task.CompletedTask;
-    }
+    public void ReportServerSettings(ServerSettingsResponse settings) =>
+        Update(_serverSlot, () => _server = sanitizer.Server(settings));
 
-    public Task ReportServerSettings(ServerSettingsResponse settings, CancellationToken cancellationToken = default)
+    public void ReportFailure(CollectorSourceSection section, CollectorSourceFailure failure)
     {
-        Update(
-            () =>
-            {
-                _server = sanitizer.Server(settings);
-                _serverSlot = _serverSlot.Succeeded(timeProvider.GetUtcNow());
-            },
-            () => _serverSlot = _serverSlot.Failed(timeProvider.GetUtcNow(), SnapshotSourceState.Unavailable),
-            "server");
-        return Task.CompletedTask;
-    }
-
-    public Task ReportFailure(
-        CollectorSourceSection section,
-        CollectorSourceFailure failure,
-        CancellationToken cancellationToken = default)
-    {
-        SnapshotEnvelopeV1 envelope;
+        var slot = section switch
+        {
+            CollectorSourceSection.Players => _playersSlot,
+            CollectorSourceSection.World => _worldSlot,
+            CollectorSourceSection.Server => _serverSlot,
+            _ => throw new ArgumentOutOfRangeException(nameof(section), section, null)
+        };
+        var state = failure == CollectorSourceFailure.Unauthorized
+            ? SnapshotSourceState.Unauthorized
+            : SnapshotSourceState.Unavailable;
         lock (_gate)
         {
             var now = timeProvider.GetUtcNow();
-            var state = failure == CollectorSourceFailure.Unauthorized
-                ? SnapshotSourceState.Unauthorized
-                : SnapshotSourceState.Unavailable;
-            switch (section)
-            {
-                case CollectorSourceSection.Players:
-                    _playersSlot = _playersSlot.Failed(now, state);
-                    break;
-                case CollectorSourceSection.World:
-                    _worldSlot = _worldSlot.Failed(now, state);
-                    break;
-                case CollectorSourceSection.Server:
-                    _serverSlot = _serverSlot.Failed(now, state);
-                    break;
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(section), section, null);
-            }
-
-            envelope = CreateEnvelope(now);
-            SnapshotContractV1.Validate(envelope);
+            slot.Fail(now, state);
+            Publish(now);
         }
-
-        queue.Publish(envelope);
-        return Task.CompletedTask;
     }
 
-    private void Update(Action update, Action fail, string section)
+    private void Update(SourceSlot slot, Action update)
     {
-        SnapshotEnvelopeV1 envelope;
         lock (_gate)
         {
             try
             {
                 update();
-                if (_invalidSections.Remove(section))
+                slot.Succeed(timeProvider.GetUtcNow());
+                if (slot.Invalid)
                 {
+                    slot.Invalid = false;
                     logger.LogInformation(
                         "The {Section} source data recovered; fresh sanitized data is available again.",
-                        section);
+                        slot.Name);
                 }
             }
             catch (Exception exception) when (exception is InvalidDataException or ArgumentException or OverflowException)
             {
-                fail();
-                if (_invalidSections.Add(section))
+                slot.Fail(timeProvider.GetUtcNow(), SnapshotSourceState.Unavailable);
+                if (!slot.Invalid)
                 {
+                    slot.Invalid = true;
                     logger.LogWarning(
                         "Rejected invalid {Section} source data ({ExceptionType}); the related snapshot section " +
                         "may be stale. The collector will retry; update Palworld or the collector if this persists.",
-                        section,
+                        slot.Name,
                         exception.GetType().Name);
                 }
                 else
                 {
                     logger.LogDebug(
                         "Still rejecting invalid {Section} source data ({ExceptionType}); retained the last sanitized value.",
-                        section,
+                        slot.Name,
                         exception.GetType().Name);
                 }
             }
 
-            envelope = CreateEnvelope(timeProvider.GetUtcNow());
-            SnapshotContractV1.Validate(envelope);
+            Publish(timeProvider.GetUtcNow());
         }
-
-        queue.Publish(envelope);
     }
 
-    private SnapshotEnvelopeV1 CreateEnvelope(DateTimeOffset now)
+    private void Publish(DateTimeOffset now)
     {
         var composition = sanitizer.Compose(_players, _world, _stageRefreshPending);
-        return new SnapshotEnvelopeV1(
+        var envelope = new SnapshotEnvelopeV1(
             SnapshotSchemaVersions.V1,
-            typeof(SnapshotCollectorApiService).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
+            CollectorVersion,
             now,
             _collectorEpoch,
             _sequence++,
             new LiveSnapshotV1(
-                new SnapshotSection<IReadOnlyList<PublicPlayer>>(
-                    _playersSlot.Status(_players is not null),
-                    _players is null ? null : composition.Players),
-                new SnapshotSection<PublicWorldData>(
-                    _worldSlot.Status(_world is not null),
-                    _world is null ? null : composition.World),
-                new SnapshotSection<PublicServerDetails>(
-                    _serverSlot.Status(_server is not null),
-                    _server)));
+                new(_playersSlot.Status, composition.Players),
+                new(_worldSlot.Status, composition.World),
+                new(_serverSlot.Status, _server)));
+
+        SnapshotContractV1.Validate(envelope);
+        // Enqueue under the same lock so a slower reporter cannot overwrite a newer sequence.
+        queue.Publish(envelope);
     }
 
-    private readonly record struct SourceSlot(
-        SnapshotSourceState State,
-        DateTimeOffset? LastAttemptedAt,
-        DateTimeOffset? LastSuccessfulAt)
+    private sealed class SourceSlot(string name)
     {
-        public SourceSlot Succeeded(DateTimeOffset now) =>
-            new(SnapshotSourceState.Healthy, now, now);
+        public string Name { get; } = name;
+        public bool Invalid { get; set; }
+        public SourceStatus Status { get; private set; } = new(SnapshotSourceState.Pending, false, null, null);
 
-        public SourceSlot Failed(DateTimeOffset now, SnapshotSourceState state) =>
-            new(state, now, LastSuccessfulAt);
+        public void Succeed(DateTimeOffset now) =>
+            Status = new(SnapshotSourceState.Healthy, false, now, now);
 
-        public SourceStatus Status(bool hasData) => new(
-            State,
-            (State is SnapshotSourceState.Unauthorized or SnapshotSourceState.Unavailable) && hasData,
-            LastAttemptedAt,
-            LastSuccessfulAt);
+        public void Fail(DateTimeOffset now, SnapshotSourceState state) =>
+            Status = new(state, Status.LastSuccessfulAt.HasValue, now, Status.LastSuccessfulAt);
     }
 }

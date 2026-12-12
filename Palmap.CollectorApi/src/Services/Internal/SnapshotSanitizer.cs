@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Buffers.Text;
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
@@ -60,7 +61,7 @@ internal sealed class SnapshotSanitizer(IOptionsMonitor<PalmapIngestSettings> se
         {
             var playersByUser = new Dictionary<string, SanitizedPlayerContext>(StringComparer.Ordinal);
             var guilds = new Dictionary<string, GuildAccumulator>(StringComparer.Ordinal);
-            var guildPals = new Dictionary<string, List<WorldActor>>(StringComparer.Ordinal);
+            var guildPals = new List<(GuildAccumulator Guild, WorldActor Pal)>();
             var counts = new ActorCountAccumulator();
 
             GuildAccumulator GuildFor(string rawId, string? name)
@@ -115,23 +116,16 @@ internal sealed class SnapshotSanitizer(IOptionsMonitor<PalmapIngestSettings> se
                 }
                 else if (actor.UnitType == "BaseCampPal" && !string.IsNullOrWhiteSpace(actor.GuildId))
                 {
-                    GuildFor(actor.GuildId, actor.GuildName).Add(actor);
-                    if (!guildPals.TryGetValue(actor.GuildId, out var pals))
-                    {
-                        pals = [];
-                        guildPals.Add(actor.GuildId, pals);
-                    }
-
-                    pals.Add(actor);
+                    var guild = GuildFor(actor.GuildId, actor.GuildName);
+                    guild.Add(actor);
+                    guildPals.Add((guild, actor));
                 }
             }
 
-            foreach (var (rawGuildId, pals) in guildPals)
+            // Bases can occur after their workers in the Palworld response.
+            foreach (var (guild, pal) in guildPals)
             {
-                foreach (var pal in pals)
-                {
-                    guilds[rawGuildId].AssignToNearestBase(pal);
-                }
+                guild.AssignToNearestBase(pal);
             }
 
             var projectedGuilds = guilds.Select(pair => pair.Value.ToSanitized(pair.Key, privacyKey))
@@ -281,31 +275,25 @@ internal sealed class SnapshotSanitizer(IOptionsMonitor<PalmapIngestSettings> se
     }
 
     private byte[] PrivacyKey() =>
-        PalmapIngestSettingsValidator.DecodePrivacyKey(settings.CurrentValue.PrivacyKey!);
+        Convert.FromBase64String(settings.CurrentValue.PrivacyKey!);
 
     private static string Opaque(byte[] privacyKey, OpaqueIdKind kind, string rawId)
     {
-        var raw = Encoding.UTF8.GetBytes(rawId);
-        var input = new byte[OpaqueIdContext.Length + 5 + raw.Length];
-        OpaqueIdContext.CopyTo(input);
-        input[OpaqueIdContext.Length] = checked((byte)((int)kind + 1));
-        BinaryPrimitives.WriteInt32BigEndian(input.AsSpan(OpaqueIdContext.Length + 1, 4), raw.Length);
-        raw.CopyTo(input, OpaqueIdContext.Length + 5);
+        var rawLength = Encoding.UTF8.GetByteCount(rawId);
+        var input = new byte[OpaqueIdContext.Length + 5 + rawLength];
+        Span<byte> digest = stackalloc byte[HMACSHA256.HashSizeInBytes];
         try
         {
-            var digest = HMACSHA256.HashData(privacyKey, input);
-            try
-            {
-                return Convert.ToBase64String(digest).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(digest);
-            }
+            OpaqueIdContext.CopyTo(input);
+            input[OpaqueIdContext.Length] = checked((byte)((int)kind + 1));
+            BinaryPrimitives.WriteInt32BigEndian(input.AsSpan(OpaqueIdContext.Length + 1), rawLength);
+            Encoding.UTF8.GetBytes(rawId, input.AsSpan(OpaqueIdContext.Length + 5));
+            HMACSHA256.HashData(privacyKey, input, digest);
+            return Base64Url.EncodeToString(digest);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(raw);
+            CryptographicOperations.ZeroMemory(digest);
             CryptographicOperations.ZeroMemory(input);
         }
     }

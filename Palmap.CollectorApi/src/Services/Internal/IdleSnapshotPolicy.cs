@@ -8,60 +8,45 @@ namespace Palmap.CollectorApi.Services.Internal;
 
 internal sealed class IdleSnapshotPolicy(TimeProvider timeProvider)
 {
-    private PublicServerDetails? _acceptedServer;
-    private byte[]? _acceptedDeliveryConfigurationDigest;
-    private DateTimeOffset _acceptedAt;
-    private int _acceptedSchemaVersion;
-    private string? _acceptedCollectorVersion;
-    private bool _armed;
+    private sealed record Baseline(
+        int SchemaVersion,
+        string CollectorVersion,
+        PublicServerDetails Server,
+        byte[] DeliveryDigest,
+        DateTimeOffset AcceptedAt);
+
+    private Baseline? _accepted;
 
     public bool ShouldDeliver(SnapshotEnvelopeV1 snapshot, PalmapIngestSettings current)
     {
-        if (!current.SuppressIdleSnapshots)
+        if (_accepted is { } baseline &&
+            current.SuppressIdleSnapshots &&
+            IsCompleteHealthyEmpty(snapshot) &&
+            timeProvider.GetUtcNow() < baseline.AcceptedAt.AddMilliseconds(current.IdleSnapshotHeartbeatIntervalMs) &&
+            Matches(baseline, snapshot, current))
         {
-            Reset();
-            return true;
+            return false;
         }
 
-        if (!IsCompleteHealthyEmpty(snapshot))
-        {
-            Reset();
-            return true;
-        }
-
-        if (!_armed)
-        {
-            return true;
-        }
-
-        var heartbeatDue = _acceptedAt.AddMilliseconds(current.IdleSnapshotHeartbeatIntervalMs);
-        if (timeProvider.GetUtcNow() >= heartbeatDue || !HasSamePublicConfiguration(snapshot, current))
-        {
-            Reset();
-            return true;
-        }
-
-        return false;
+        Reset();
+        return true;
     }
 
     public void MarkAccepted(SnapshotEnvelopeV1 snapshot, PalmapIngestSettings current)
     {
-        if (!current.SuppressIdleSnapshots || !IsCompleteHealthyEmpty(snapshot))
-        {
-            Reset();
-            return;
-        }
-
         Reset();
-        _acceptedSchemaVersion = snapshot.SchemaVersion;
-        _acceptedCollectorVersion = snapshot.CollectorVersion;
-        _acceptedServer = snapshot.Snapshot.Server.Data;
-        _acceptedDeliveryConfigurationDigest = DeliveryConfigurationDigest(current);
-        _acceptedAt = timeProvider.GetUtcNow();
-        _armed = true;
+        if (current.SuppressIdleSnapshots && IsCompleteHealthyEmpty(snapshot))
+        {
+            _accepted = new Baseline(
+                snapshot.SchemaVersion,
+                snapshot.CollectorVersion,
+                snapshot.Snapshot.Server.Data!,
+                DeliveryConfigurationDigest(current),
+                timeProvider.GetUtcNow());
+        }
     }
 
-    internal static bool IsCompleteHealthyEmpty(SnapshotEnvelopeV1 snapshot) =>
+    private static bool IsCompleteHealthyEmpty(SnapshotEnvelopeV1 snapshot) =>
         IsFreshAndHealthy(snapshot.Snapshot.Players.Status) &&
         snapshot.Snapshot.Players.Data is { Count: 0 } &&
         IsFreshAndHealthy(snapshot.Snapshot.World.Status) &&
@@ -69,34 +54,28 @@ internal sealed class IdleSnapshotPolicy(TimeProvider timeProvider)
         IsFreshAndHealthy(snapshot.Snapshot.Server.Status) &&
         snapshot.Snapshot.Server.Data is not null;
 
-    private bool HasSamePublicConfiguration(SnapshotEnvelopeV1 snapshot, PalmapIngestSettings current)
+    private static bool Matches(Baseline baseline, SnapshotEnvelopeV1 snapshot, PalmapIngestSettings current)
     {
         var server = snapshot.Snapshot.Server.Data!;
-        var deliveryConfigurationDigest = DeliveryConfigurationDigest(current);
+        var digest = DeliveryConfigurationDigest(current);
         try
         {
-            return snapshot.SchemaVersion == _acceptedSchemaVersion &&
-                string.Equals(snapshot.CollectorVersion, _acceptedCollectorVersion, StringComparison.Ordinal) &&
-                _acceptedDeliveryConfigurationDigest is not null &&
-                CryptographicOperations.FixedTimeEquals(
-                    deliveryConfigurationDigest,
-                    _acceptedDeliveryConfigurationDigest) &&
-                _acceptedServer is not null &&
-                string.Equals(server.Name, _acceptedServer.Name, StringComparison.Ordinal) &&
-                string.Equals(server.Description, _acceptedServer.Description, StringComparison.Ordinal) &&
-                server.SupportedPlatforms.SequenceEqual(_acceptedServer.SupportedPlatforms, StringComparer.Ordinal) &&
-                server.MaxPlayers == _acceptedServer.MaxPlayers &&
-                server.MaxPalsPerBase == _acceptedServer.MaxPalsPerBase &&
-                server.DayTimeSpeedRate == _acceptedServer.DayTimeSpeedRate &&
-                server.NightTimeSpeedRate == _acceptedServer.NightTimeSpeedRate &&
-                server.PvpEnabled == _acceptedServer.PvpEnabled &&
-                server.Rules == _acceptedServer.Rules;
+            return snapshot.SchemaVersion == baseline.SchemaVersion &&
+                snapshot.CollectorVersion == baseline.CollectorVersion &&
+                CryptographicOperations.FixedTimeEquals(digest, baseline.DeliveryDigest) &&
+                SameServer(server, baseline.Server);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(deliveryConfigurationDigest);
+            CryptographicOperations.ZeroMemory(digest);
         }
     }
+
+    // Record equality covers every scalar and rule, but platform lists need value comparison.
+    private static bool SameServer(PublicServerDetails current, PublicServerDetails accepted) =>
+        ReferenceEquals(current, accepted) ||
+        current.SupportedPlatforms.SequenceEqual(accepted.SupportedPlatforms, StringComparer.Ordinal) &&
+        current with { SupportedPlatforms = accepted.SupportedPlatforms } == accepted;
 
     private static bool IsFreshAndHealthy(SourceStatus status) =>
         status.State == SnapshotSourceState.Healthy && !status.IsStale;
@@ -133,16 +112,10 @@ internal sealed class IdleSnapshotPolicy(TimeProvider timeProvider)
 
     private void Reset()
     {
-        _acceptedServer = null;
-        if (_acceptedDeliveryConfigurationDigest is not null)
+        if (_accepted is not null)
         {
-            CryptographicOperations.ZeroMemory(_acceptedDeliveryConfigurationDigest);
+            CryptographicOperations.ZeroMemory(_accepted.DeliveryDigest);
+            _accepted = null;
         }
-
-        _acceptedDeliveryConfigurationDigest = null;
-        _acceptedAt = default;
-        _acceptedSchemaVersion = default;
-        _acceptedCollectorVersion = null;
-        _armed = false;
     }
 }

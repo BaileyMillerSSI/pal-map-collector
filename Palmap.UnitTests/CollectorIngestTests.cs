@@ -3,7 +3,6 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -25,13 +24,7 @@ public sealed class CollectorIngestTests
     [Fact]
     public void IngestOptionsDefaultToTheHostedPalMapEndpoint()
     {
-        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            EnvironmentName = Environments.Production
-        });
-        AddValidIngestConfiguration(builder.Configuration);
-        builder.AddCollectorApi();
-        using var host = builder.Build();
+        using var host = IngestHost();
 
         var settings = host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value;
 
@@ -46,14 +39,7 @@ public sealed class CollectorIngestTests
     [Fact]
     public void IdleSnapshotSuppressionCanBeExplicitlyDisabled()
     {
-        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            EnvironmentName = Environments.Production
-        });
-        AddValidIngestConfiguration(builder.Configuration);
-        builder.Configuration["PalmapIngest:SuppressIdleSnapshots"] = "false";
-        builder.AddCollectorApi();
-        using var host = builder.Build();
+        using var host = IngestHost(configuration => configuration["PalmapIngest:SuppressIdleSnapshots"] = "false");
 
         var settings = host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value;
 
@@ -63,16 +49,7 @@ public sealed class CollectorIngestTests
     [Fact]
     public void IdleSnapshotHeartbeatIntervalMustBePositive()
     {
-        var builder = Host.CreateApplicationBuilder();
-        AddValidIngestConfiguration(builder.Configuration);
-        builder.Configuration["PalmapIngest:IdleSnapshotHeartbeatIntervalMs"] = "0";
-        builder.AddCollectorApi();
-        using var host = builder.Build();
-
-        Assert.Throws<OptionsValidationException>(() =>
-        {
-            _ = host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value;
-        });
+        AssertInvalidIngestConfiguration(configuration => configuration["PalmapIngest:IdleSnapshotHeartbeatIntervalMs"] = "0");
     }
 
     [Theory]
@@ -88,14 +65,11 @@ public sealed class CollectorIngestTests
         string endpoint,
         bool valid)
     {
-        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+        using var host = IngestHost(configuration =>
         {
-            EnvironmentName = environment
-        });
-        AddValidIngestConfiguration(builder.Configuration, endpoint);
-        builder.Configuration["PalmapIngest:AllowInsecureHttp"] = allowInsecureHttp.ToString();
-        builder.AddCollectorApi();
-        using var host = builder.Build();
+            configuration["PalmapIngest:Endpoint"] = endpoint;
+            configuration["PalmapIngest:AllowInsecureHttp"] = allowInsecureHttp.ToString();
+        }, environment);
 
         if (valid)
         {
@@ -104,27 +78,17 @@ public sealed class CollectorIngestTests
         else
         {
             Assert.Throws<OptionsValidationException>(() =>
-            {
-                _ = host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value;
-            });
+                host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value);
         }
     }
 
     [Theory]
     [InlineData("not-base64")]
     [InlineData("AAECAwQFBgcICQoLDA0ODw==")]
+    [InlineData("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")]
     public void PrivacyKeyMustBeExactly256Bits(string privacyKey)
     {
-        var builder = Host.CreateApplicationBuilder();
-        AddValidIngestConfiguration(builder.Configuration);
-        builder.Configuration["PalmapIngest:PrivacyKey"] = privacyKey;
-        builder.AddCollectorApi();
-        using var host = builder.Build();
-
-        Assert.Throws<OptionsValidationException>(() =>
-        {
-            _ = host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value;
-        });
+        AssertInvalidIngestConfiguration(configuration => configuration["PalmapIngest:PrivacyKey"] = privacyKey);
     }
 
     [Theory]
@@ -134,7 +98,10 @@ public sealed class CollectorIngestTests
     public void IngestEndpointRejectsUserInfoQueryAndFragment(string endpoint)
     {
         AssertInvalidIngestConfiguration(configuration =>
-            AddValidIngestConfiguration(configuration, endpoint));
+        {
+            configuration["PalmapIngest:Endpoint"] = endpoint;
+            configuration["PalmapIngest:AllowInsecureHttp"] = "true";
+        }, Environments.Development);
     }
 
     [Theory]
@@ -148,30 +115,19 @@ public sealed class CollectorIngestTests
     {
         AssertInvalidIngestConfiguration(configuration =>
         {
-            AddValidIngestConfiguration(configuration);
             configuration["PalmapIngest:ClientId"] = clientId;
             configuration["PalmapIngest:ClientSecret"] = clientSecret;
         });
     }
 
-    [Fact]
-    public void IngestCredentialLengthsAreBounded()
+    [Theory]
+    [InlineData("ClientId", 15)]
+    [InlineData("ClientId", 61)]
+    [InlineData("ClientSecret", 129)]
+    public void IngestCredentialLengthsAreBounded(string key, int length)
     {
-        AssertInvalidIngestConfiguration(configuration =>
-        {
-            AddValidIngestConfiguration(configuration);
-            configuration["PalmapIngest:ClientId"] = $"pmc_{new string('A', 15)}";
-        });
-        AssertInvalidIngestConfiguration(configuration =>
-        {
-            AddValidIngestConfiguration(configuration);
-            configuration["PalmapIngest:ClientId"] = $"pmc_{new string('A', 61)}";
-        });
-        AssertInvalidIngestConfiguration(configuration =>
-        {
-            AddValidIngestConfiguration(configuration);
-            configuration["PalmapIngest:ClientSecret"] = new string('B', 129);
-        });
+        var value = key == "ClientId" ? $"pmc_{new string('A', length)}" : new string('B', length);
+        AssertInvalidIngestConfiguration(configuration => configuration[$"PalmapIngest:{key}"] = value);
     }
 
     [Theory]
@@ -180,11 +136,7 @@ public sealed class CollectorIngestTests
     public void IngestClientIdAcceptsHostedBoundaryLengths(int suffixLength)
     {
         var expectedClientId = $"pmc_{new string('A', suffixLength)}";
-        var builder = Host.CreateApplicationBuilder();
-        AddValidIngestConfiguration(builder.Configuration);
-        builder.Configuration["PalmapIngest:ClientId"] = expectedClientId;
-        builder.AddCollectorApi();
-        using var host = builder.Build();
+        using var host = IngestHost(configuration => configuration["PalmapIngest:ClientId"] = expectedClientId);
 
         var settings = host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value;
 
@@ -194,21 +146,11 @@ public sealed class CollectorIngestTests
     [Fact]
     public async Task CollectorBuildsFullAllowlistedSnapshotAndRetainsFailedSection()
     {
-        var options = new StaticOptionsMonitor<PalmapIngestSettings>(ValidSettings());
-        var sanitizer = new SnapshotSanitizer(options);
-        var queue = new LatestSnapshotQueue();
-        var refreshSignal = new GameDataRefreshSignal();
-        var service = new SnapshotCollectorApiService(
-            sanitizer,
-            queue,
-            refreshSignal,
-            new StaticOptionsMonitor<CollectorSettings>(new()),
-            TimeProvider.System,
-            NullLogger<SnapshotCollectorApiService>.Instance);
+        var (service, queue, _) = CreateCollectorService();
 
-        await service.ReportPlayerLocations(Players());
-        await service.ReportGameData(World(), service.CaptureWorldRevision());
-        await service.ReportServerSettings(Server());
+        service.ReportPlayerLocations(Players());
+        service.ReportGameData(World(), service.CaptureWorldRevision());
+        service.ReportServerSettings(Server());
         var complete = await queue.Read(CancellationToken.None);
         var json = SnapshotContractV1.Serialize(complete);
 
@@ -216,13 +158,16 @@ public sealed class CollectorIngestTests
         Assert.Equal(SnapshotSourceState.Healthy, complete.Snapshot.World.Status.State);
         Assert.Equal(SnapshotSourceState.Healthy, complete.Snapshot.Server.Status.State);
         var player = Assert.Single(complete.Snapshot.Players.Data!);
-        Assert.Equal(43, player.Id.Length);
+        Assert.Equal("1STjyicQ1pBCvX376q1NAyH3oY_RY9vjNX7xMEv6b2A", player.Id);
         Assert.Equal(PlayerLocationKind.Instance, player.Location.Kind);
         Assert.Equal("instance", player.Location.Stage);
         Assert.Null(player.Location.X);
         var guild = Assert.Single(complete.Snapshot.World.Data!.Guilds);
         Assert.Equal(guild.Id, player.GuildId);
-        Assert.Equal(1, Assert.Single(guild.Bases).PalCount);
+        Assert.Equal("8dIzvrJyd3-YoTExc7TXh8E4gvRsuZm-JE4UMyMPGlo", guild.Id);
+        var baseData = Assert.Single(guild.Bases);
+        Assert.Equal("gp5jqWSNGVYfA0jJXvw8Th8r_iT6ZGCivnnhB5KAvc4", baseData.Id);
+        Assert.Equal(1, baseData.PalCount);
         Assert.Null(complete.Snapshot.Server.Data!.Rules.MaxBuildings);
         Assert.DoesNotContain("raw-player-id", json, StringComparison.Ordinal);
         Assert.DoesNotContain("raw-user-id", json, StringComparison.Ordinal);
@@ -230,7 +175,7 @@ public sealed class CollectorIngestTests
         Assert.DoesNotContain("198.51.100.4", json, StringComparison.Ordinal);
         Assert.DoesNotContain("Dungeon_Boss_Secret", json, StringComparison.Ordinal);
 
-        await service.ReportFailure(
+        service.ReportFailure(
             CollectorSourceSection.Players,
             CollectorSourceFailure.Unauthorized);
         var unauthorized = await queue.Read(CancellationToken.None);
@@ -240,7 +185,7 @@ public sealed class CollectorIngestTests
         Assert.NotNull(unauthorized.Snapshot.Players.Status.LastSuccessfulAt);
         Assert.NotNull(unauthorized.Snapshot.Players.Data);
 
-        await service.ReportPlayerLocations(Players() with
+        service.ReportPlayerLocations(Players() with
         {
             Players = [Players().Players[0] with { Ping = double.NaN }]
         });
@@ -252,29 +197,82 @@ public sealed class CollectorIngestTests
     }
 
     [Fact]
+    public async Task WorldAndServerFailuresAreStaleOnlyWhenAValidValueWasRetained()
+    {
+        var (service, queue, _) = CreateCollectorService();
+        service.ReportFailure(CollectorSourceSection.World, CollectorSourceFailure.Unauthorized);
+        service.ReportFailure(CollectorSourceSection.Server, CollectorSourceFailure.Unavailable);
+        var missing = (await queue.Read(CancellationToken.None)).Snapshot;
+
+        Assert.Equal(SnapshotSourceState.Unauthorized, missing.World.Status.State);
+        Assert.False(missing.World.Status.IsStale);
+        Assert.False(missing.Server.Status.IsStale);
+        Assert.Null(missing.World.Data);
+        Assert.Null(missing.Server.Data);
+
+        service.ReportGameData(World(), service.CaptureWorldRevision());
+        service.ReportServerSettings(Server());
+        var healthy = (await queue.Read(CancellationToken.None)).Snapshot;
+        service.ReportGameData(World() with { Time = "" }, service.CaptureWorldRevision());
+        service.ReportServerSettings(Server() with { ServerPlayerMaxNum = -1 });
+        var stale = (await queue.Read(CancellationToken.None)).Snapshot;
+
+        Assert.True(stale.World.Status.IsStale);
+        Assert.True(stale.Server.Status.IsStale);
+        Assert.Equal(healthy.World.Status.LastSuccessfulAt, stale.World.Status.LastSuccessfulAt);
+        Assert.Equal(healthy.Server.Status.LastSuccessfulAt, stale.Server.Status.LastSuccessfulAt);
+        Assert.Equal(healthy.World.Data!.Stats, stale.World.Data!.Stats);
+        Assert.Equal(healthy.Server.Data, stale.Server.Data);
+    }
+
+    [Fact]
+    public async Task IdleSuppressionComparesSanitizedPlatformListsAndServerRulesByValue()
+    {
+        var (service, queue, _) = CreateCollectorService();
+        var policy = new IdleSnapshotPolicy(TimeProvider.System);
+        var settings = ValidSettings();
+        service.ReportPlayerLocations(new PlayerListResponse { Players = [] });
+        service.ReportGameData(World(), service.CaptureWorldRevision());
+        service.ReportServerSettings(Server());
+        policy.MarkAccepted(await queue.Read(CancellationToken.None), settings);
+
+        service.ReportServerSettings(Server() with { CrossplayPlatforms = ["Steam", "Xbox"] });
+        Assert.False(policy.ShouldDeliver(await queue.Read(CancellationToken.None), settings));
+
+        var reordered = Server() with { CrossplayPlatforms = ["Xbox", "Steam"] };
+        service.ReportServerSettings(reordered);
+        var changed = await queue.Read(CancellationToken.None);
+        Assert.True(policy.ShouldDeliver(changed, settings));
+        policy.MarkAccepted(changed, settings);
+
+        service.ReportServerSettings(reordered with { ExpRate = 2 });
+        Assert.True(policy.ShouldDeliver(await queue.Read(CancellationToken.None), settings));
+    }
+
+    [Fact]
     public async Task StablePlayersRemainRenderableAndTeleportRefreshesAreDeduplicated()
     {
         var (service, queue, refreshSignal) = CreateCollectorService();
 
-        await service.ReportPlayerLocations(PlayersAt(12_500, -4_200));
+        service.ReportPlayerLocations(PlayersAt(12_500, -4_200));
         var firstPlayers = await queue.Read(CancellationToken.None);
         Assert.Equal(PlayerLocationKind.Unknown, Assert.Single(firstPlayers.Snapshot.Players.Data!).Location.Kind);
         Assert.Equal(1, await refreshSignal.WaitForRevisionAfter(0, CancellationToken.None));
 
-        await service.ReportGameData(World("None"), service.CaptureWorldRevision());
+        service.ReportGameData(World("None"), service.CaptureWorldRevision());
         _ = await queue.Read(CancellationToken.None);
 
-        await service.ReportPlayerLocations(PlayersAt(12_510, -4_195));
+        service.ReportPlayerLocations(PlayersAt(12_510, -4_195));
         var ordinaryMovement = await queue.Read(CancellationToken.None);
         Assert.Equal(PlayerLocationKind.Overworld, Assert.Single(ordinaryMovement.Snapshot.Players.Data!).Location.Kind);
         Assert.Equal(1, service.CaptureWorldRevision());
 
-        await service.ReportPlayerLocations(PlayersAt(62_510, -4_195));
+        service.ReportPlayerLocations(PlayersAt(62_510, -4_195));
         var teleport = await queue.Read(CancellationToken.None);
         Assert.Equal(PlayerLocationKind.Unknown, Assert.Single(teleport.Snapshot.Players.Data!).Location.Kind);
         Assert.Equal(2, service.CaptureWorldRevision());
 
-        await service.ReportPlayerLocations(PlayersAt(112_510, -4_195));
+        service.ReportPlayerLocations(PlayersAt(112_510, -4_195));
         var repeatedTeleport = await queue.Read(CancellationToken.None);
         Assert.Equal(PlayerLocationKind.Unknown, Assert.Single(repeatedTeleport.Snapshot.Players.Data!).Location.Kind);
         Assert.Equal(2, service.CaptureWorldRevision());
@@ -285,22 +283,22 @@ public sealed class CollectorIngestTests
     public async Task InFlightWorldResponseCannotClearANewerPlayerTransition()
     {
         var (service, queue, refreshSignal) = CreateCollectorService();
-        await service.ReportPlayerLocations(PlayersAt(12_500, -4_200));
+        service.ReportPlayerLocations(PlayersAt(12_500, -4_200));
         _ = await queue.Read(CancellationToken.None);
         _ = await refreshSignal.WaitForRevisionAfter(0, CancellationToken.None);
-        await service.ReportGameData(World("None"), service.CaptureWorldRevision());
+        service.ReportGameData(World("None"), service.CaptureWorldRevision());
         _ = await queue.Read(CancellationToken.None);
 
         var inFlightRevision = service.CaptureWorldRevision();
-        await service.ReportPlayerLocations(PlayersAt(62_500, -4_200));
+        service.ReportPlayerLocations(PlayersAt(62_500, -4_200));
         _ = await queue.Read(CancellationToken.None);
         var transitionRevision = service.CaptureWorldRevision();
 
-        await service.ReportGameData(World("None"), inFlightRevision);
+        service.ReportGameData(World("None"), inFlightRevision);
         var olderWorld = await queue.Read(CancellationToken.None);
         Assert.Equal(PlayerLocationKind.Unknown, Assert.Single(olderWorld.Snapshot.Players.Data!).Location.Kind);
 
-        await service.ReportGameData(World("None"), transitionRevision);
+        service.ReportGameData(World("None"), transitionRevision);
         var refreshedWorld = await queue.Read(CancellationToken.None);
         Assert.Equal(PlayerLocationKind.Overworld, Assert.Single(refreshedWorld.Snapshot.Players.Data!).Location.Kind);
     }
@@ -309,19 +307,19 @@ public sealed class CollectorIngestTests
     public async Task OfflinePlayersArePrunedFromPendingRefreshes()
     {
         var (service, queue, refreshSignal) = CreateCollectorService();
-        await service.ReportPlayerLocations(PlayersAt(12_500, -4_200));
+        service.ReportPlayerLocations(PlayersAt(12_500, -4_200));
         _ = await queue.Read(CancellationToken.None);
         _ = await refreshSignal.WaitForRevisionAfter(0, CancellationToken.None);
-        await service.ReportGameData(World("None"), service.CaptureWorldRevision());
+        service.ReportGameData(World("None"), service.CaptureWorldRevision());
         _ = await queue.Read(CancellationToken.None);
 
-        await service.ReportPlayerLocations(PlayersAt(62_500, -4_200));
+        service.ReportPlayerLocations(PlayersAt(62_500, -4_200));
         _ = await queue.Read(CancellationToken.None);
         Assert.Equal(2, service.CaptureWorldRevision());
 
-        await service.ReportPlayerLocations(new PlayerListResponse { Players = [] });
+        service.ReportPlayerLocations(new PlayerListResponse { Players = [] });
         _ = await queue.Read(CancellationToken.None);
-        await service.ReportPlayerLocations(PlayersAt(62_500, -4_200));
+        service.ReportPlayerLocations(PlayersAt(62_500, -4_200));
         var rejoined = await queue.Read(CancellationToken.None);
 
         Assert.Equal(3, service.CaptureWorldRevision());
@@ -345,7 +343,7 @@ public sealed class CollectorIngestTests
     {
         var (service, queue, _) = CreateCollectorService();
         var first = Players().Players[0];
-        await service.ReportPlayerLocations(new PlayerListResponse
+        service.ReportPlayerLocations(new PlayerListResponse
         {
             Players =
             [
@@ -360,8 +358,8 @@ public sealed class CollectorIngestTests
                 }
             ]
         });
-        await service.ReportGameData(ParityWorld(), service.CaptureWorldRevision());
-        await service.ReportServerSettings(FullServer());
+        service.ReportGameData(ParityWorld(), service.CaptureWorldRevision());
+        service.ReportServerSettings(FullServer());
         var envelope = await queue.Read(CancellationToken.None);
 
         Assert.Equal(2, envelope.Snapshot.Players.Data!.Count);
@@ -450,10 +448,15 @@ public sealed class CollectorIngestTests
     [Theory]
     [InlineData(HttpStatusCode.Accepted, "Accepted")]
     [InlineData(HttpStatusCode.Unauthorized, "Terminal")]
+    [InlineData(HttpStatusCode.Forbidden, "Terminal")]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge, "Terminal")]
+    [InlineData(HttpStatusCode.UnsupportedMediaType, "Terminal")]
     [InlineData(HttpStatusCode.UpgradeRequired, "Terminal")]
     [InlineData(HttpStatusCode.TooManyRequests, "Retry")]
     [InlineData(HttpStatusCode.InternalServerError, "Retry")]
+    [InlineData(HttpStatusCode.RequestTimeout, "Retry")]
     [InlineData(HttpStatusCode.BadRequest, "Rejected")]
+    [InlineData(HttpStatusCode.Conflict, "Rejected")]
     public void DeliveryClassifiesStatusWithoutReadingUpstreamBody(HttpStatusCode status, string expected)
     {
         var result = SnapshotDeliveryService.Classify(
@@ -525,16 +528,19 @@ public sealed class CollectorIngestTests
         TimeProvider.System,
         NullLogger<SnapshotDeliveryService>.Instance);
 
-    private static void AddValidIngestConfiguration(IConfiguration configuration, string? endpoint = null)
+    private static IHost IngestHost(Action<IConfiguration>? configure = null, string? environment = null)
     {
-        if (endpoint is not null)
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
         {
-            configuration["PalmapIngest:Endpoint"] = endpoint;
-        }
-
-        configuration["PalmapIngest:ClientId"] = ValidClientId;
-        configuration["PalmapIngest:ClientSecret"] = ValidClientSecret;
-        configuration["PalmapIngest:PrivacyKey"] = Convert.ToBase64String(Enumerable.Range(0, 32).Select(value => (byte)value).ToArray());
+            EnvironmentName = environment ?? Environments.Production
+        });
+        var settings = ValidSettings();
+        builder.Configuration["PalmapIngest:ClientId"] = settings.ClientId;
+        builder.Configuration["PalmapIngest:ClientSecret"] = settings.ClientSecret;
+        builder.Configuration["PalmapIngest:PrivacyKey"] = settings.PrivacyKey;
+        configure?.Invoke(builder.Configuration);
+        builder.AddCollectorApi();
+        return builder.Build();
     }
 
     private static PalmapIngestSettings ValidSettings() => new()
@@ -675,17 +681,11 @@ public sealed class CollectorIngestTests
     private static string FixturePath() =>
         Path.Combine(AppContext.BaseDirectory, "fixtures", "snapshot-v1.synthetic.json");
 
-    private static void AssertInvalidIngestConfiguration(Action<IConfiguration> configure)
+    private static void AssertInvalidIngestConfiguration(Action<IConfiguration> configure, string? environment = null)
     {
-        var builder = Host.CreateApplicationBuilder();
-        configure(builder.Configuration);
-        builder.AddCollectorApi();
-        using var host = builder.Build();
-
+        using var host = IngestHost(configure, environment);
         Assert.Throws<OptionsValidationException>(() =>
-        {
-            _ = host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value;
-        });
+            host.Services.GetRequiredService<IOptions<PalmapIngestSettings>>().Value);
     }
 
     private sealed class HttpClientFactory(HttpClient client) : IHttpClientFactory

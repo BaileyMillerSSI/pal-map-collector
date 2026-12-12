@@ -15,22 +15,20 @@ internal sealed class GameDataReportTimedBackgroundService(
     IPalworldApiHealthService palworldHealthService,
     ICollectorDelay collectorDelay,
     ILogger<GameDataReportTimedBackgroundService> logger)
-    : TimedReporterBackgroundService(palworldHealthService, collectorDelay, logger)
+    : TimedReporterBackgroundService(
+        CollectorSourceSection.World, "game data",
+        collectorApiService, collectorSettings, palworldHealthService, collectorDelay, logger)
 {
     private long _completedRevision = -1;
 
-    protected override int ReportIntervalMs => collectorSettings.CurrentValue.GameDataUpdateIntervalMs;
-
-    protected override int FailureRetryIntervalMs => collectorSettings.CurrentValue.FailureRetryIntervalMs;
-
-    protected override string ReportDescription => "game data";
+    protected override int ReportIntervalMs => Settings.GameDataUpdateIntervalMs;
 
     internal override async Task ReportOnce(CancellationToken cancellationToken)
     {
-        var requestedRevision = collectorApiService.CaptureWorldRevision();
+        var requestedRevision = Collector.CaptureWorldRevision();
         using var palworldApiService = palworldApiServiceFactory.Create();
         var snapshot = await palworldApiService.WorldActorSnapshot(cancellationToken);
-        await collectorApiService.ReportGameData(snapshot, requestedRevision, cancellationToken);
+        Collector.ReportGameData(snapshot, requestedRevision);
         _completedRevision = requestedRevision;
         logger.LogDebug("Collected {ActorCount} world actors.", snapshot.ActorData.Count);
     }
@@ -38,30 +36,19 @@ internal sealed class GameDataReportTimedBackgroundService(
     protected override async Task WaitAfterSuccessfulReport(CancellationToken cancellationToken)
     {
         using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var interval = Delay(ReportIntervalMs, waitCancellation.Token);
+        var interval = base.WaitAfterSuccessfulReport(waitCancellation.Token);
         var refresh = refreshSignal
             .WaitForRevisionAfter(_completedRevision, waitCancellation.Token)
             .AsTask();
         await Task.WhenAny(interval, refresh);
         await waitCancellation.CancelAsync();
-        await Observe(interval, waitCancellation.Token);
-        await Observe(refresh, waitCancellation.Token);
-    }
-
-    private static async Task Observe(Task task, CancellationToken cancellationToken)
-    {
         try
         {
-            await task;
+            await Task.WhenAll(interval, refresh);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (waitCancellation.IsCancellationRequested)
         {
             // The other wait completed first, or the reporter is stopping.
         }
     }
-
-    protected override Task ReportFailure(
-        CollectorSourceFailure failure,
-        CancellationToken cancellationToken) =>
-        collectorApiService.ReportFailure(CollectorSourceSection.World, failure, cancellationToken);
 }

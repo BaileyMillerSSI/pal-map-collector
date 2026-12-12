@@ -20,18 +20,12 @@ internal sealed class RecordingCollectorApiService : ICollectorApiService
 
     public long WorldRevision { get; set; }
 
-    public Task ReportPlayerLocations(PlayerListResponse players, CancellationToken cancellationToken = default)
-    {
+    public void ReportPlayerLocations(PlayerListResponse players) =>
         Players = players;
-        return Task.CompletedTask;
-    }
 
     public long CaptureWorldRevision() => WorldRevision;
 
-    public Task ReportGameData(
-        WorldActorSnapshotResponse snapshot,
-        long requestedRevision,
-        CancellationToken cancellationToken = default)
+    public void ReportGameData(WorldActorSnapshotResponse snapshot, long requestedRevision)
     {
         Snapshot = snapshot;
         ReportedWorldRevisions.Add(requestedRevision);
@@ -39,22 +33,11 @@ internal sealed class RecordingCollectorApiService : ICollectorApiService
         {
             SecondWorldReport.TrySetResult();
         }
-
-        return Task.CompletedTask;
     }
 
-    public Task ReportServerSettings(ServerSettingsResponse settings, CancellationToken cancellationToken = default)
-    {
+    public void ReportServerSettings(ServerSettingsResponse settings) =>
         Settings = settings;
-        return Task.CompletedTask;
-    }
 
-    public Task ReportFailure(
-        CollectorSourceSection section,
-        CollectorSourceFailure failure,
-        CancellationToken cancellationToken = default)
-    {
+    public void ReportFailure(CollectorSourceSection section, CollectorSourceFailure failure) =>
         Failures.Add((section, failure));
-        return Task.CompletedTask;
-    }
 }

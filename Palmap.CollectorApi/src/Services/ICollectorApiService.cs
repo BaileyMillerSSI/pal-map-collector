@@ -4,17 +4,11 @@ namespace Palmap.CollectorApi.Services;
 
 internal interface ICollectorApiService
 {
-    Task ReportPlayerLocations(PlayerListResponse players, CancellationToken cancellationToken = default);
+    void ReportPlayerLocations(PlayerListResponse players);
     long CaptureWorldRevision();
-    Task ReportGameData(
-        WorldActorSnapshotResponse snapshot,
-        long requestedRevision,
-        CancellationToken cancellationToken = default);
-    Task ReportServerSettings(ServerSettingsResponse settings, CancellationToken cancellationToken = default);
-    Task ReportFailure(
-        CollectorSourceSection section,
-        CollectorSourceFailure failure,
-        CancellationToken cancellationToken = default);
+    void ReportGameData(WorldActorSnapshotResponse snapshot, long requestedRevision);
+    void ReportServerSettings(ServerSettingsResponse settings);
+    void ReportFailure(CollectorSourceSection section, CollectorSourceFailure failure);
 }
 
 internal enum CollectorSourceSection { Players, World, Server }
